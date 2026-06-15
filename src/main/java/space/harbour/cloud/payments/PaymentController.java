@@ -25,8 +25,8 @@ import java.util.List;
 @Validated
 public class PaymentController {
 
-	static final String STORE_ID_HEADER = "Store-Id";
-	static final String IDEMPOTENCY_KEY_HEADER = "Idempotency-Key";
+	public static final String STORE_ID_HEADER = "Store-Id";
+	public static final String IDEMPOTENCY_KEY_HEADER = "Idempotency-Key";
 
 	private final PaymentService paymentService;
 

@@ -11,7 +11,9 @@ The service exposes a small Payments API used by point-of-sale terminals in Star
 
 | Concept | Where it lives |
 |---|---|
-| **Idempotent writes** — a terminal can safely retry after a network timeout without creating a duplicate payment | `PaymentService` + `PaymentRepository` (keyed on `Store-Id` × `Idempotency-Key`) |
+| **Idempotent writes** — a terminal can safely retry after a network timeout without creating a duplicate payment | `PaymentService` + sharded `PaymentRepository` (keyed on `Store-Id` × `Idempotency-Key`) |
+| **Async bulk processing** — a client submits many payments, gets a request id, and polls status while a background worker creates each payment | `bulkpayments` package |
+| **Static relational sharding** — payment rows are distributed across more than one Postgres instance by `Store-Id` hash | `payments/storage` package + `compose.yaml` |
 | **Input validation** — structured `400 Bad Request` responses via Jakarta Bean Validation | `PaymentRequest`, `PaymentExceptionHandler` |
 | **Network fault injection** — Toxiproxy sits in front of the app so you can simulate latency, packet loss, and timeouts without changing a line of code | `compose.yaml`, `toxiproxy.json` |
 | **Transaction viewer UI** — a vanilla-JS single-page app served as a static resource | `src/main/resources/static/index.html` |
@@ -46,6 +48,54 @@ GET /api/v1/payments?storeId=<store-id>
 GET /api/v1/payments/{paymentId}
 ```
 
+#### Submit a bulk payment request
+```
+POST /api/v1/payment-batches
+Store-Id: <store-id>
+Content-Type: application/json
+
+{
+  "payments": [
+    {
+      "idempotencyKey": "notebook-001",
+      "coffeeType": "LATTE",
+      "price": 3.50,
+      "currency": "EUR",
+      "loyaltyCardId": "card-123"
+    }
+  ]
+}
+```
+
+The request is stored in the relational control shard and the API immediately
+returns `202 Accepted`:
+
+```json
+{
+  "requestId": "73b62914-1f73-4a15-8b32-d0cf87a31f3c",
+  "status": "PENDING",
+  "totalPayments": 1
+}
+```
+
+The background worker then creates each payment entry through the payment system
+and updates the request status. By default the worker uses the local
+`PaymentService` adapter, which is convenient for running one app locally. To
+send each item to a separate remote payments service over HTTP, configure:
+
+```properties
+bulk-payments.remote-base-url=http://localhost:8081
+```
+
+#### Query a bulk payment request
+```
+GET /api/v1/payment-batches/{requestId}
+```
+
+Statuses are `PENDING`, `PROCESSING`, `DONE`, and `FAILED`. A request is `DONE`
+when every payment item was created successfully. It is `FAILED` if at least one
+item failed.
+
 ### Coffee types
 `ESPRESSO` · `DOUBLE_ESPRESSO` · `AMERICANO` · `LATTE` · `CAPPUCCINO` · `FLAT_WHITE` · `MOCHA` · `CORTADO` · `MACCHIATO` · `COLD_BREW`
 
@@ -63,9 +113,10 @@ GET /api/v1/payments/{paymentId}
 
 ## Running the application
 
-### 1. Start the Spring Boot app (with Toxiproxy sidecar)
+### 1. Start the Spring Boot app (with Postgres shards and Toxiproxy sidecar)
 
-Spring Boot's Docker Compose integration starts Toxiproxy automatically when you launch the app.
+Spring Boot's Docker Compose integration starts two Postgres payment shards and
+Toxiproxy automatically when you launch the app.
 
 ```bash
 ./gradlew bootRun
@@ -78,6 +129,8 @@ The app is now reachable on two ports:
 | **8080** | Spring Boot directly |
 | **9091** | Toxiproxy proxy — use this to experience injected faults |
 | **8474** | Toxiproxy management API |
+| **5433** | Postgres payment shard 0 |
+| **5434** | Postgres payment shard 1 |
 
 Open the transaction viewer UI at **http://localhost:8080** (or **http://localhost:9091** to route through the proxy).
 
@@ -88,6 +141,37 @@ Open the transaction viewer UI at **http://localhost:8080** (or **http://localho
 ```
 
 Tests use MockMvc — no Docker needed.
+
+---
+
+## Relational sharding
+
+Payment rows are stored in Postgres, sharded by `Store-Id`. The shard number is:
+
+```
+floorMod(storeId.hashCode(), configuredShardCount)
+```
+
+The shard count is static and configured by listing database instances:
+
+```properties
+payment-shards.instances[0].name=shard-0
+payment-shards.instances[0].url=jdbc:postgresql://localhost:5433/starharbour
+payment-shards.instances[0].username=starharbour
+payment-shards.instances[0].password=starharbour
+
+payment-shards.instances[1].name=shard-1
+payment-shards.instances[1].url=jdbc:postgresql://localhost:5434/starharbour
+payment-shards.instances[1].username=starharbour
+payment-shards.instances[1].password=starharbour
+```
+
+The homework does not require resharding, so changing the shard count is a
+deployment-time decision for a fresh dataset.
+
+Bulk request metadata is stored in shard 0 as a control database. The actual
+`payments` table exists on every shard, and each payment row is written only to
+its selected shard.
 
 ---
 
@@ -138,6 +222,7 @@ harbour-cloud-26/
 │   ├── main/
 │   │   ├── java/space/harbour/cloud/
 │   │   │   ├── CloudApplication.java          # Spring Boot entry point
+│   │   │   ├── bulkpayments/                  # Async bulk request API + worker
 │   │   │   └── payments/
 │   │   │       ├── Payment.java               # Domain record
 │   │   │       ├── PaymentRequest.java        # Validated request body
@@ -145,9 +230,10 @@ harbour-cloud-26/
 │   │   │       ├── CoffeeType.java            # Enum of coffee varieties
 │   │   │       ├── PaymentController.java     # REST endpoints
 │   │   │       ├── PaymentService.java        # Idempotency logic
-│   │   │       ├── PaymentRepository.java     # In-memory store
+│   │   │       ├── PaymentRepository.java     # Sharded JDBC store
 │   │   │       ├── PaymentConfig.java         # Clock bean
-│   │   │       └── PaymentExceptionHandler.java # 400 error shaping
+│   │   │       ├── PaymentExceptionHandler.java # 400 error shaping
+│   │   │       └── storage/                   # Shard configuration + schema setup
 │   │   └── resources/
 │   │       ├── application.properties
 │   │       └── static/index.html             # Transaction viewer UI
